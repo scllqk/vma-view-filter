@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.0");
+KPM_VERSION("1.0.1");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -44,11 +44,15 @@ typedef struct vf_seq_head {
 } vf_seq_head_t;
 
 struct vf_fields {
+    unsigned long addr, addr_len;
     unsigned long off, off_len;
     unsigned long dev, dev_len;
     unsigned long ino, ino_len;
     unsigned long path, path_len;
 };
+
+static int vf_hexv(char c);
+static int vf_fmt_hex(char *dst, unsigned long v, int width);
 
 static int target_tgid = -1;
 static unsigned long vf_hits;
@@ -163,6 +167,7 @@ static int vf_parse_fields(const char *line, unsigned long len,
     unsigned long i = 0;
     int field = 0;
 
+    f->addr = f->addr_len = 0;
     f->off = f->off_len = 0;
     f->dev = f->dev_len = 0;
     f->ino = f->ino_len = 0;
@@ -179,7 +184,10 @@ static int vf_parse_fields(const char *line, unsigned long len,
         while (i < len && line[i] != ' ')
             i++;
         flen = i - start;
-        if (field == 2) {
+        if (field == 0) {
+            f->addr = start;
+            f->addr_len = flen;
+        } else if (field == 2) {
             f->off = start;
             f->off_len = flen;
         } else if (field == 3) {
@@ -227,9 +235,47 @@ static int vf_disguise_line(char *line, unsigned long len)
         if (f.dev_len >= 5)
             vf_copy(line + f.dev, "fc:10", 5);
 
-        if (f.ino_len >= 8) {
+        /* use the alignment gap between inode and path to fit 8 digits */
+        if (f.path >= f.ino + 9) {
+            vf_blank(line + f.ino, f.path - f.ino);
+            vf_copy(line + f.ino, "22306369", 8);
+        } else if (f.ino_len >= 8) {
             vf_blank(line + f.ino, f.ino_len);
             vf_copy(line + f.ino, "22306369", 8);
+        }
+
+        /* keep offset + mapping size inside the impersonated file size */
+        {
+            unsigned long i, dash = 0, hs = 0, he = 0;
+            int ws = 0, we = 0, h;
+
+            for (i = f.addr; i < f.addr + f.addr_len; i++) {
+                if (line[i] == '-') {
+                    dash = i;
+                    break;
+                }
+            }
+            if (dash != 0) {
+                for (i = f.addr; i < dash; i++) {
+                    h = vf_hexv(line[i]);
+                    if (h < 0)
+                        break;
+                    hs = (hs << 4) | (unsigned long)h;
+                    ws++;
+                }
+                for (i = dash + 1; i < f.addr + f.addr_len; i++) {
+                    h = vf_hexv(line[i]);
+                    if (h < 0)
+                        break;
+                    he = (he << 4) | (unsigned long)h;
+                    we++;
+                }
+                if (ws != 0 && we != 0 && he > hs &&
+                    he - hs > 0x200000UL) {
+                    if (vf_fmt_hex(line + dash + 1, hs + 0x6a000UL, we))
+                        vf_hits++;
+                }
+            }
         }
     } else {
         /* not enough room for a library path: normalize to plain anonymous */
@@ -255,6 +301,18 @@ static int vf_hexv(char c)
     if (c >= 'a' && c <= 'f')
         return c - 'a' + 10;
     return -1;
+}
+
+/* write v as lowercase hex, exactly width chars; returns 0 if it does not fit */
+static int vf_fmt_hex(char *dst, unsigned long v, int width)
+{
+    int i;
+    for (i = width - 1; i >= 0; i--) {
+        int d = (int)(v & 0xF);
+        dst[i] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        v >>= 4;
+    }
+    return v == 0;
 }
 
 /*
@@ -563,7 +621,7 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         pr_warn("[vma_view_filter] proc_task_name not found\n");
     }
 
-    pr_info("[vma_view_filter] init version=1.0.0 target=%d "
+    pr_info("[vma_view_filter] init version=1.0.1 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
             kf_proc_pid_status != 0, kf_proc_task_name != 0);

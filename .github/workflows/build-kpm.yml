@@ -25,8 +25,10 @@ jobs:
 
       - name: Install cross toolchain
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu cmake make
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 \
+            -o Acquire::Retries=2 update -qq
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 \
+            install -y -qq --no-install-recommends gcc-aarch64-linux-gnu cmake make
           aarch64-linux-gnu-gcc --version
 
       - name: Build vma_view_filter.kpm
@@ -42,7 +44,7 @@ jobs:
           H=mkpms/build/kpms/vma_view_filter/vma_view_filter.kpm
           test -s "$H"
           aarch64-linux-gnu-nm "$H" | grep -q "kpm_initcall"
-          strings -a "$H" | grep -q "version=1.0.0"
+          strings -a "$H" | grep -q "version=1.0.1"
           echo SMOKE-OK
 
       - name: Upload artifact
