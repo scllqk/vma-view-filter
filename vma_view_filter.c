@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.3");
+KPM_VERSION("1.0.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -332,50 +332,6 @@ static int vf_fix_big_anon_rx(char *line, unsigned long len)
     }
 }
 
-/*
- * Large read-only libart.so mapping: change the last letter of the path
- * (libart.so -> libarX.so) so that path matching against libart.so misses.
- */
-static int vf_hide_ro_art(char *line, unsigned long len)
-{
-    static const char ro_art[] = "/apex/com.android.art/lib64/libart.so";
-    static const char cloaked[] = "/apex/com.android.art/lib64/libarX.so";
-    static const char ro[] = " r--";
-    unsigned long i = 0, start = 0, end = 0, k, off;
-    const char *hit;
-    int w, h;
-
-    w = 0;
-    while (i < len && (h = vf_hexv(line[i])) >= 0 && w < 16) {
-        start = (start << 4) | (unsigned long)h;
-        i++;
-        w++;
-    }
-    if (w == 0 || i >= len || line[i] != '-')
-        return 0;
-    i++;
-    w = 0;
-    while (i < len && (h = vf_hexv(line[i])) >= 0 && w < 16) {
-        end = (end << 4) | (unsigned long)h;
-        i++;
-        w++;
-    }
-    if (w == 0 || end <= start || end - start < 0xc00000UL)
-        return 0;
-    hit = vf_find(line, len, ro_art, sizeof(ro_art) - 1);
-    if (hit == 0)
-        return 0;
-    if (vf_find(line, (unsigned long)(hit - line), ro, sizeof(ro) - 1) == 0)
-        return 0;
-    off = (unsigned long)(hit - line);
-    for (k = 0; k < sizeof(ro_art) - 1; k++) {
-        if (ro_art[k] != cloaked[k])
-            line[off + k] = cloaked[k];
-    }
-    vf_hits++;
-    return 1;
-}
-
 static void vf_maps_line(char *line, unsigned long len)
 {
     static const char *const needles[] = {
@@ -396,7 +352,6 @@ static void vf_maps_line(char *line, unsigned long len)
     else if (hit)
         vf_disguise_line(line, len);
     vf_fix_big_anon_rx(line, len);
-    vf_hide_ro_art(line, len);
 }
 
 /* ---------- thread name hiding ---------- */
