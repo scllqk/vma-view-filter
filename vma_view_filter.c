@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.2");
+KPM_VERSION("1.0.3");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -195,6 +195,51 @@ static int vf_parse_fields(const char *line, unsigned long len,
     return 0;
 }
 
+static int vf_all_zero(const char *p, unsigned long n)
+{
+    unsigned long i;
+    for (i = 0; i < n; i++) {
+        if (p[i] != '0')
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Agent memfd line (the one carrying an ELF mapping of the agent itself):
+ * keep proccloak 0.2.15's masquerade as a real system library mapping so
+ * that path-based open/ELF probes resolve to a real, innocent file.
+ */
+static int vf_fake_agent_line(char *line, unsigned long len)
+{
+    static const char fake_path[] = "/system/lib64/libc++.so";
+    struct vf_fields f;
+
+    if (!vf_parse_fields(line, len, &f) || f.path_len == 0)
+        return 0;
+
+    vf_blank(line + f.path, f.path_len);
+    if (f.path_len >= sizeof(fake_path) - 1)
+        vf_copy(line + f.path, fake_path, sizeof(fake_path) - 1);
+
+    if (f.off_len >= 8 && vf_all_zero(line + f.off, f.off_len))
+        vf_copy(line + f.off, "00001000", 8);
+
+    if (f.dev_len >= 5)
+        vf_copy(line + f.dev, "fc:10", 5);
+
+    if (f.path >= f.ino + 9) {
+        vf_blank(line + f.ino, f.path - f.ino);
+        vf_copy(line + f.ino, "22306369", 8);
+    } else if (f.ino_len >= 8) {
+        vf_blank(line + f.ino, f.ino_len);
+        vf_copy(line + f.ino, "22306369", 8);
+    }
+
+    vf_hits++;
+    return 1;
+}
+
 /*
  * Normalize a matched line to a plain anonymous mapping: path blanked,
  * offset 00000000, dev 00:00, inode 0.  The later big-anon-rx pass then
@@ -346,7 +391,9 @@ static void vf_maps_line(char *line, unsigned long len)
             break;
         }
     }
-    if (hit)
+    if (vf_find(line, len, "frida-agent", 11))
+        vf_fake_agent_line(line, len);
+    else if (hit)
         vf_disguise_line(line, len);
     vf_fix_big_anon_rx(line, len);
     vf_hide_ro_art(line, len);
@@ -536,7 +583,7 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         pr_warn("[vma_view_filter] proc_task_name not found\n");
     }
 
-    pr_info("[vma_view_filter] init version=1.0.2 target=%d "
+    pr_info("[vma_view_filter] init version=1.0.3 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
             kf_proc_pid_status != 0, kf_proc_task_name != 0);
