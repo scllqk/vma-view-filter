@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.1");
+KPM_VERSION("1.0.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -52,7 +52,6 @@ struct vf_fields {
 };
 
 static int vf_hexv(char c);
-static int vf_fmt_hex(char *dst, unsigned long v, int width);
 
 static int target_tgid = -1;
 static unsigned long vf_hits;
@@ -115,16 +114,6 @@ static void vf_copy(char *dst, const char *src, unsigned long n)
     unsigned long i;
     for (i = 0; i < n; i++)
         dst[i] = src[i];
-}
-
-static int vf_all_zero(const char *p, unsigned long n)
-{
-    unsigned long i;
-    for (i = 0; i < n; i++) {
-        if (p[i] != '0')
-            return 0;
-    }
-    return 1;
 }
 
 static int vf_parse_pid(const char *s)
@@ -207,87 +196,25 @@ static int vf_parse_fields(const char *line, unsigned long len,
 }
 
 /*
- * Turn a matched line into a plausible file-backed mapping of a real system
- * library so that path-based lookups, file-open probes and ELF symbol scans
- * all resolve to that library instead of the original mapping.
+ * Normalize a matched line to a plain anonymous mapping: path blanked,
+ * offset 00000000, dev 00:00, inode 0.  The later big-anon-rx pass then
+ * clamps any oversized executable region.
  */
 static int vf_disguise_line(char *line, unsigned long len)
 {
-    static const char fake_path[] = "/system/lib64/libc++.so";
-    static const char fake_path_short[] = "/system/lib64/libc.so";
     struct vf_fields f;
 
     if (!vf_parse_fields(line, len, &f) || f.path_len == 0)
         return 0;
 
-    if (f.path_len >= sizeof(fake_path_short) - 1) {
-        vf_blank(line + f.path, f.path_len);
-        if (f.path_len >= sizeof(fake_path) - 1)
-            vf_copy(line + f.path, fake_path, sizeof(fake_path) - 1);
-        else
-            vf_copy(line + f.path, fake_path_short,
-                    sizeof(fake_path_short) - 1);
-
-        /* a zero offset makes some scanners inspect the mapping's own ELF */
-        if (f.off_len >= 8 && vf_all_zero(line + f.off, f.off_len))
-            vf_copy(line + f.off, "00001000", 8);
-
-        if (f.dev_len >= 5)
-            vf_copy(line + f.dev, "fc:10", 5);
-
-        /* use the alignment gap between inode and path to fit 8 digits */
-        if (f.path >= f.ino + 9) {
-            vf_blank(line + f.ino, f.path - f.ino);
-            vf_copy(line + f.ino, "22306369", 8);
-        } else if (f.ino_len >= 8) {
-            vf_blank(line + f.ino, f.ino_len);
-            vf_copy(line + f.ino, "22306369", 8);
-        }
-
-        /* keep offset + mapping size inside the impersonated file size */
-        {
-            unsigned long i, dash = 0, hs = 0, he = 0;
-            int ws = 0, we = 0, h;
-
-            for (i = f.addr; i < f.addr + f.addr_len; i++) {
-                if (line[i] == '-') {
-                    dash = i;
-                    break;
-                }
-            }
-            if (dash != 0) {
-                for (i = f.addr; i < dash; i++) {
-                    h = vf_hexv(line[i]);
-                    if (h < 0)
-                        break;
-                    hs = (hs << 4) | (unsigned long)h;
-                    ws++;
-                }
-                for (i = dash + 1; i < f.addr + f.addr_len; i++) {
-                    h = vf_hexv(line[i]);
-                    if (h < 0)
-                        break;
-                    he = (he << 4) | (unsigned long)h;
-                    we++;
-                }
-                if (ws != 0 && we != 0 && he > hs &&
-                    he - hs > 0x200000UL) {
-                    if (vf_fmt_hex(line + dash + 1, hs + 0x6a000UL, we))
-                        vf_hits++;
-                }
-            }
-        }
-    } else {
-        /* not enough room for a library path: normalize to plain anonymous */
-        vf_blank(line + f.path, f.path_len);
-        if (f.off_len >= 8)
-            vf_copy(line + f.off, "00000000", 8);
-        if (f.dev_len >= 5)
-            vf_copy(line + f.dev, "00:00", 5);
-        if (f.ino_len > 0) {
-            vf_blank(line + f.ino, f.ino_len);
-            line[f.ino] = '0';
-        }
+    vf_blank(line + f.path, f.path_len);
+    if (f.off_len >= 8)
+        vf_copy(line + f.off, "00000000", 8);
+    if (f.dev_len >= 5)
+        vf_copy(line + f.dev, "00:00", 5);
+    if (f.ino_len > 0) {
+        vf_blank(line + f.ino, f.ino_len);
+        line[f.ino] = '0';
     }
 
     vf_hits++;
@@ -301,18 +228,6 @@ static int vf_hexv(char c)
     if (c >= 'a' && c <= 'f')
         return c - 'a' + 10;
     return -1;
-}
-
-/* write v as lowercase hex, exactly width chars; returns 0 if it does not fit */
-static int vf_fmt_hex(char *dst, unsigned long v, int width)
-{
-    int i;
-    for (i = width - 1; i >= 0; i--) {
-        int d = (int)(v & 0xF);
-        dst[i] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
-        v >>= 4;
-    }
-    return v == 0;
 }
 
 /*
@@ -621,7 +536,7 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         pr_warn("[vma_view_filter] proc_task_name not found\n");
     }
 
-    pr_info("[vma_view_filter] init version=1.0.1 target=%d "
+    pr_info("[vma_view_filter] init version=1.0.2 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
             kf_proc_pid_status != 0, kf_proc_task_name != 0);
