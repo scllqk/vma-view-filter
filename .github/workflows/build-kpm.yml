@@ -1,0 +1,54 @@
+name: build-vma_view_filter
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v4
+
+      - name: Checkout build harness
+        run: |
+          git clone --depth 1 https://github.com/scllqk/mkpms.git mkpms
+          cd mkpms
+          git submodule update --init --recursive
+          cd ..
+          mkdir -p mkpms/kpms/vma_view_filter
+          cp vma_view_filter.c CMakeLists.txt mkpms/kpms/vma_view_filter/
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu cmake make
+          aarch64-linux-gnu-gcc --version
+
+      - name: Build vma_view_filter.kpm
+        run: |
+          cmake -S mkpms -B mkpms/build \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build mkpms/build --target vma_view_filter.kpm -j"$(nproc)"
+          ls -l mkpms/build/kpms/vma_view_filter/vma_view_filter.kpm
+
+      - name: Smoke check
+        run: |
+          H=mkpms/build/kpms/vma_view_filter/vma_view_filter.kpm
+          test -s "$H"
+          aarch64-linux-gnu-nm "$H" | grep -q "kpm_initcall"
+          strings -a "$H" | grep -q "version=1.0.0"
+          echo SMOKE-OK
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vma_view_filter-${{ github.sha }}
+          path: mkpms/build/kpms/vma_view_filter/vma_view_filter.kpm
+          if-no-files-found: error
+          retention-days: 7

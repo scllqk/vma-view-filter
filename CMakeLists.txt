@@ -1,0 +1,1 @@
+add_kpm_module(vma_view_filter vma_view_filter.c)
