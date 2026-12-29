@@ -73,6 +73,7 @@ static void *kf_show_smap;
 static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
 static void vf_kill_before(hook_fargs2_t *args, void *udata);
+static void vf_capture_ld_base(const char *line, unsigned long len);
 static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
@@ -616,7 +617,7 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
     (void)udata;
 
     if (target_tgid < 0 && !vf_guard_on) return;
-    if (target_tgid >= 0 && target_tgid != 0 && current->tgid != target_tgid) return;
+    if (target_tgid >= 0 && target_tgid != 0 && kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
     if (!kf_sys_clone || !args || !args->arg0 || vf_ld_base == 0) return;
     regs = (struct pt_regs *)args->arg0;
     flags = regs->regs[0];
