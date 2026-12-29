@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.4");
+KPM_VERSION("1.0.5");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -55,11 +55,18 @@ static int vf_hexv(char c);
 
 static int target_tgid = -1;
 static unsigned long vf_hits;
+static char vf_guard_comm[16];
+static int vf_guard_on;
+static unsigned long vf_guard_hits;
+static void *kf_sys_kill;
+static void *kf_sys_tgkill;
 
 static void *kf_show_map_vma;
 static void *kf_show_smap;
 static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
+static void vf_kill_before(hook_fargs2_t *args, void *udata);
+static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -478,6 +485,41 @@ static void vf_task_name_after(hook_fargs2_t *args, void *udata)
     vf_task_name_rewrite(m->buf, start, end);
 }
 
+
+/* Optional target-scoped self-signal guard, enabled by "ctl0 comm:<name>".
+ * Only suppresses fatal signals a guarded process sends to itself; no effect
+ * on other processes or on signals sent to other pids. */
+static int vf_comm_guarded(void)
+{
+    return vf_guard_on && strncmp(current->comm, vf_guard_comm, 15) == 0;
+}
+
+static void vf_kill_before(hook_fargs2_t *args, void *udata)
+{
+    int pid, sig;
+    (void)udata;
+    if (!vf_comm_guarded()) return;
+    pid = (int)args->arg0;
+    sig = (int)args->arg1;
+    if ((pid == (int)current->tgid || pid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+        args->arg1 = 0;
+        vf_guard_hits++;
+    }
+}
+
+static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
+{
+    int tgid, sig;
+    (void)udata;
+    if (!vf_comm_guarded()) return;
+    tgid = (int)args->arg0;
+    sig = (int)args->arg2;
+    if ((tgid == (int)current->tgid || tgid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+        args->arg2 = 0;
+        vf_guard_hits++;
+    }
+}
+
 /* ---------- module entry points ---------- */
 
 static long vf_init(const char *args, const char *event, void *__user reserved)
@@ -538,7 +580,18 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         pr_warn("[vma_view_filter] proc_task_name not found\n");
     }
 
-    pr_info("[vma_view_filter] init version=1.0.3 target=%d "
+    kf_sys_kill = (void *)kallsyms_lookup_name("__arm64_sys_kill");
+    if (kf_sys_kill != 0) {
+        ret = hook_wrap2(kf_sys_kill, vf_kill_before, 0, 0);
+        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_kill failed: %d\n", ret); kf_sys_kill = 0; }
+    }
+    kf_sys_tgkill = (void *)kallsyms_lookup_name("__arm64_sys_tgkill");
+    if (kf_sys_tgkill != 0) {
+        ret = hook_wrap2(kf_sys_tgkill, vf_tgkill_before, 0, 0);
+        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_tgkill failed: %d\n", ret); kf_sys_tgkill = 0; }
+    }
+
+    pr_info("[vma_view_filter] init version=1.0.5 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
             kf_proc_pid_status != 0, kf_proc_task_name != 0);
@@ -549,9 +602,23 @@ static long vf_control(const char *ctl_args, char *__user out_msg, int outlen)
 {
     (void)out_msg;
     (void)outlen;
-    target_tgid = vf_parse_pid(ctl_args);
-    pr_info("[vma_view_filter] control target_tgid=%d hits=%lu\n",
-            target_tgid, vf_hits);
+    if (ctl_args && strncmp(ctl_args, "comm:", 5) == 0) {
+        const char *p = ctl_args + 5;
+        unsigned long i = 0;
+        while (i < 15 && p[i] != 0 && p[i] != ' ') {
+            vf_guard_comm[i] = p[i];
+            i++;
+        }
+        vf_guard_comm[i] = 0;
+        vf_guard_on = (i > 0);
+    } else if (ctl_args && strncmp(ctl_args, "off", 3) == 0) {
+        vf_guard_on = 0;
+        target_tgid = -1;
+    } else {
+        target_tgid = vf_parse_pid(ctl_args);
+    }
+    pr_info("[vma_view_filter] control target_tgid=%d guard=%d:%s guard_hits=%lu hits=%lu\n",
+            target_tgid, vf_guard_on, vf_guard_comm, vf_guard_hits, vf_hits);
     return 0;
 }
 
@@ -574,7 +641,9 @@ static long vf_exit(void *__user reserved)
         hook_unwrap(kf_proc_task_name, vf_seq_before, vf_task_name_after);
         kf_proc_task_name = 0;
     }
-    pr_info("[vma_view_filter] exit hits=%lu\n", vf_hits);
+    if (kf_sys_kill != 0) { hook_unwrap(kf_sys_kill, vf_kill_before, 0); kf_sys_kill = 0; }
+    if (kf_sys_tgkill != 0) { hook_unwrap(kf_sys_tgkill, vf_tgkill_before, 0); kf_sys_tgkill = 0; }
+    pr_info("[vma_view_filter] exit guard_hits=%lu hits=%lu\n", vf_guard_hits, vf_hits);
     return 0;
 }
 
