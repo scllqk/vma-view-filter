@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.14");
+KPM_VERSION("1.0.15");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -213,6 +213,41 @@ static int vf_all_zero(const char *p, unsigned long n)
     return 1;
 }
 
+static int vf_hexv(char c);
+
+/*
+ * Clamp the disguised agent line's VMA end so (end - start) is consistent with
+ * the real /system/lib64/libc++.so file size (762856 B on device). Otherwise
+ * enhanced_find_string() computes end-start (~68MB for the agent memfd) against
+ * a 745KB ELF, mprotects past EOF and faults in WebView's PROT_NONE guard.
+ */
+static void vf_clamp_agent_end(char *line, unsigned long len)
+{
+    unsigned long i = 0, start = 0, new_end;
+    int w = 0, h, dash, ew = 0, k;
+    char tmp[16];
+
+    while (i < len && (h = vf_hexv(line[i])) >= 0 && w < 16) {
+        start = (start << 4) | (unsigned long)h;
+        i++; w++;
+    }
+    if (w == 0 || i >= len || line[i] != '-') return;
+    dash = (int)i;
+    i++;
+    {
+        unsigned long j = i;
+        while (j < len && vf_hexv(line[j]) >= 0) { ew++; j++; }
+    }
+    if (ew <= 0 || ew > 16) return;
+    new_end = start + 0xB0000UL; /* 720896 B < 762856 B, page-aligned */
+    for (k = ew - 1; k >= 0; k--) {
+        tmp[k] = "0123456789abcdef"[new_end & 0xfUL];
+        new_end >>= 4;
+    }
+    if (new_end != 0) return; /* would change address width */
+    vf_copy(line + dash + 1, tmp, (unsigned int)ew);
+}
+
 /*
  * Agent memfd line (the one carrying an ELF mapping of the agent itself):
  * keep proccloak 0.2.15's masquerade as a real system library mapping so
@@ -225,6 +260,8 @@ static int vf_fake_agent_line(char *line, unsigned long len)
 
     if (!vf_parse_fields(line, len, &f) || f.path_len == 0)
         return 0;
+
+    vf_clamp_agent_end(line, len);
 
     vf_blank(line + f.path, f.path_len);
     if (f.path_len >= sizeof(fake_path) - 1)
@@ -359,7 +396,7 @@ static void vf_maps_line(char *line, unsigned long len)
         vf_fake_agent_line(line, len);
     else if (hit)
         vf_disguise_line(line, len);
-    /* disabled: falsifies VMA end for gethacker ELF math */
+    vf_fix_big_anon_rx(line, len); /* keep VMA sizes <= 2MB for ELF math */
 }
 
 /* ---------- thread name hiding ---------- */
