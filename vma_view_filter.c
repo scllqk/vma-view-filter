@@ -60,6 +60,7 @@ static int vf_guard_on;
 static unsigned long vf_guard_hits;
 static void *kf_sys_kill;
 static void *kf_sys_tgkill;
+static void (*kf_get_task_comm)(char *, unsigned long, void *);
 
 static void *kf_show_map_vma;
 static void *kf_show_smap;
@@ -491,7 +492,10 @@ static void vf_task_name_after(hook_fargs2_t *args, void *udata)
  * on other processes or on signals sent to other pids. */
 static int vf_comm_guarded(void)
 {
-    return vf_guard_on && strncmp(current->comm, vf_guard_comm, 15) == 0;
+    char comm[16] = { 0 };
+    if (!vf_guard_on || kf_get_task_comm == 0) return 0;
+    kf_get_task_comm(comm, sizeof(comm), (void *)current);
+    return strncmp(comm, vf_guard_comm, 15) == 0;
 }
 
 static void vf_kill_before(hook_fargs2_t *args, void *udata)
@@ -501,7 +505,7 @@ static void vf_kill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     pid = (int)args->arg0;
     sig = (int)args->arg1;
-    if ((pid == (int)current->tgid || pid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
         args->arg1 = 0;
         vf_guard_hits++;
     }
@@ -514,7 +518,7 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     tgid = (int)args->arg0;
     sig = (int)args->arg2;
-    if ((tgid == (int)current->tgid || tgid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
         args->arg2 = 0;
         vf_guard_hits++;
     }
@@ -580,6 +584,9 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         pr_warn("[vma_view_filter] proc_task_name not found\n");
     }
 
+    kf_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
+    if (kf_get_task_comm == 0)
+        pr_warn("[vma_view_filter] __get_task_comm not found\n");
     kf_sys_kill = (void *)kallsyms_lookup_name("__arm64_sys_kill");
     if (kf_sys_kill != 0) {
         ret = hook_wrap2(kf_sys_kill, vf_kill_before, 0, 0);
