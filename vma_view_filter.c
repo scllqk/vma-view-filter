@@ -76,7 +76,7 @@ static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
 static void vf_kill_before(hook_fargs2_t *args, void *udata);
 static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
-static void vf_clone_before(hook_fargs8_t *args, void *udata);
+static void vf_clone_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -547,22 +547,25 @@ static const unsigned long vf_thread_offs[] = {
     0x4b348UL, 0x4c020UL, 0x4624cUL
 };
 
-static void vf_clone_before(hook_fargs8_t *args, void *udata)
+static void vf_clone_before(hook_fargs2_t *args, void *udata)
 {
     unsigned long tls, fn, base, off;
     unsigned int insn;
     unsigned int ret_insn = 0xd65f03c0U;
     unsigned long i;
+    void *regs;
     (void)udata;
     if (!vf_comm_guarded() || kf_flush_icache_range == 0 ||
         kf_probe_user_read == 0 || kf_probe_user_write == 0) return;
+    /* arm64 4.19 SYSCALL_DEFINE5(clone, ...) takes const struct pt_regs *regs.
+     * pt_regs: x0..x30 @0x00, sp @0xf8, pc @0x100; clone arg4 (tls) = x4 @0x20. */
+    regs = (void *)args->arg0;
+    if (!regs) return;
     vf_clone_seen++;
-    if (vf_clone_seen <= 6)
-        pr_info("[vma_view_filter] clone a0=%lx a1=%lx a2=%lx a3=%lx a4=%lx\n",
-                (unsigned long)args->arg0, (unsigned long)args->arg1,
-                (unsigned long)args->arg2, (unsigned long)args->arg3,
-                (unsigned long)args->arg4);
-    tls = (unsigned long)args->arg4;
+    tls = *(unsigned long *)((char *)regs + 0x20);
+    if (vf_clone_seen <= 4)
+        pr_info("[vma_view_filter] clone flags=%lx tls=%lx\n",
+                *(unsigned long *)regs, tls);
     if (!tls) return;
     fn = 0;
     if (kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn))) return;
@@ -664,7 +667,7 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
     kf_probe_user_write = (void *)kallsyms_lookup_name("probe_user_write");
     kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
     if (kf_sys_clone != 0) {
-        ret = hook_wrap8(kf_sys_clone, vf_clone_before, 0, 0);
+        ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_clone failed: %d\n", ret); kf_sys_clone = 0; }
     }
 
