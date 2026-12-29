@@ -76,7 +76,7 @@ static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
 static void vf_kill_before(hook_fargs2_t *args, void *udata);
 static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
-static void vf_clone_before(hook_fargs5_t *args, void *udata);
+static void vf_clone_before(hook_fargs8_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -547,7 +547,7 @@ static const unsigned long vf_thread_offs[] = {
     0x4b348UL, 0x4c020UL, 0x4624cUL
 };
 
-static void vf_clone_before(hook_fargs5_t *args, void *udata)
+static void vf_clone_before(hook_fargs8_t *args, void *udata)
 {
     unsigned long tls, fn, base, off;
     unsigned int insn;
@@ -556,18 +556,16 @@ static void vf_clone_before(hook_fargs5_t *args, void *udata)
     (void)udata;
     if (!vf_comm_guarded() || kf_flush_icache_range == 0 ||
         kf_probe_user_read == 0 || kf_probe_user_write == 0) return;
-    /* SYSCALL_DEFINE5(clone, flags, newsp, parent_tidptr, child_tidptr, tls) */
+    vf_clone_seen++;
+    if (vf_clone_seen <= 6)
+        pr_info("[vma_view_filter] clone a0=%lx a1=%lx a2=%lx a3=%lx a4=%lx\n",
+                (unsigned long)args->arg0, (unsigned long)args->arg1,
+                (unsigned long)args->arg2, (unsigned long)args->arg3,
+                (unsigned long)args->arg4);
     tls = (unsigned long)args->arg4;
     if (!tls) return;
-    vf_clone_seen++;
     fn = 0;
-    {
-        int prc = kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn));
-        if (vf_clone_seen <= 4)
-            pr_info("[vma_view_filter] clone arg3=%lx tls=%lx fn=%lx prc=%d\n",
-                    (unsigned long)args->arg3, tls, fn, prc);
-        if (prc) return;
-    }
+    if (kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn))) return;
     for (i = 0; i < sizeof(vf_thread_offs) / sizeof(vf_thread_offs[0]); i++) {
         off = vf_thread_offs[i];
         if ((fn & 0xfffUL) != (off & 0xfffUL)) continue;
@@ -666,7 +664,7 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
     kf_probe_user_write = (void *)kallsyms_lookup_name("probe_user_write");
     kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
     if (kf_sys_clone != 0) {
-        ret = hook_wrap5(kf_sys_clone, vf_clone_before, 0, 0);
+        ret = hook_wrap8(kf_sys_clone, vf_clone_before, 0, 0);
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_clone failed: %d\n", ret); kf_sys_clone = 0; }
     }
 
