@@ -31,7 +31,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.17");
+KPM_VERSION("1.0.18");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -624,7 +624,18 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
     tls = regs->regs[4];           /* x4 = tls on __arm64_sys_clone(pt_regs *) */
     if (!(flags & 0x80000UL) || tls == 0) return;
     if (vf_user_read(&entry, (void __user *)(tls + 96), sizeof(entry)) != 0) return;
-    if (entry < vf_ld_base || entry >= vf_ld_base + 0xf2000UL) return;
+    {
+        static const unsigned long detect_offs[] = {
+            0x2c91cUL, 0x45020UL, 0x3de0cUL, 0x59620UL,
+            0x4624cUL, 0x4b348UL, 0x4c020UL
+        };
+        unsigned long off = entry - vf_ld_base, k;
+        if (entry < vf_ld_base || off >= 0xf2000UL) return;
+        for (k = 0; k < sizeof(detect_offs) / sizeof(detect_offs[0]); k++)
+            if (off == detect_offs[k]) goto do_redirect;
+        return;
+    }
+do_redirect:
     stub = vf_ld_base + vf_ret_off;
     if (vf_user_write((void __user *)(tls + 96), &stub, sizeof(stub)) == 0)
         vf_clone_redirects++;
