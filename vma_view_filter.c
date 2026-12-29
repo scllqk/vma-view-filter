@@ -31,7 +31,7 @@
 #include <linux/uaccess.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.10");
+KPM_VERSION("1.0.11");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -64,7 +64,9 @@ static void *kf_sys_kill;
 static void *kf_sys_tgkill;
 static void *kf_force_sig_info;
 static void *kf_sys_exit_group;
+static void *kf_do_group_exit;
 static int vf_trace_on;
+static int vf_trace_tgid = -1;
 static void (*kf_get_task_comm)(char *, unsigned long, void *);
 
 static void *kf_show_map_vma;
@@ -73,8 +75,10 @@ static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
 static void vf_kill_before(hook_fargs2_t *args, void *udata);
 static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
+static int vf_trace_match(void);
 static void vf_sig_before(hook_fargs2_t *args, void *udata);
 static void vf_exitgrp_before(hook_fargs2_t *args, void *udata);
+static void vf_die_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -512,7 +516,7 @@ static void vf_kill_before(hook_fargs2_t *args, void *udata)
 {
     int pid, sig;
     (void)udata;
-    if (vf_trace_on)
+    if (vf_trace_match())
         pr_info("[vma_view_filter] TRACE kill pid=%d sig=%d tgid=%d\n",
                 (int)args->arg0, (int)args->arg1, kf_task_pid_nr_ns((void *)current, 1, 0));
     if (!vf_comm_guarded()) return;
@@ -529,7 +533,7 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
 {
     int tgid, sig;
     (void)udata;
-    if (vf_trace_on)
+    if (vf_trace_match())
         pr_info("[vma_view_filter] TRACE tgkill tgid=%d tid=%d sig=%d caller=%d\n",
                 (int)args->arg0, (int)args->arg1, (int)args->arg2,
                 kf_task_pid_nr_ns((void *)current, 1, 0));
@@ -545,12 +549,27 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
 
 /* Read-only death tracing (no argument changes, no skip_origin).
  * ctl0 trace:1 enables; ctl0 off / trace:0 disables. */
+static int vf_trace_match(void)
+{
+    if (!vf_trace_on) return 0;
+    if (vf_trace_tgid < 0) return 1;
+    return kf_task_pid_nr_ns((void *)current, 1, 0) == vf_trace_tgid;
+}
+
+static void vf_die_before(hook_fargs2_t *args, void *udata)
+{
+    (void)udata;
+    if (!vf_trace_match()) return;
+    pr_info("[vma_view_filter] DIE exit_code=%d tgid=%d\n",
+            (int)args->arg0, kf_task_pid_nr_ns((void *)current, 1, 0));
+}
+
 static void vf_sig_before(hook_fargs2_t *args, void *udata)
 {
     int sig;
     unsigned long si_addr = 0;
     (void)udata;
-    if (!vf_trace_on) return;
+    if (!vf_trace_match()) return;
     sig = (int)args->arg0;
     if (args->arg1 != 0)
         si_addr = *(unsigned long *)((char *)args->arg1 + 0x10); /* kernel_siginfo.si_addr */
@@ -561,7 +580,7 @@ static void vf_sig_before(hook_fargs2_t *args, void *udata)
 static void vf_exitgrp_before(hook_fargs2_t *args, void *udata)
 {
     (void)udata;
-    if (!vf_trace_on || args->arg0 == 0) return;
+    if (!vf_trace_match() || args->arg0 == 0) return;
     /* arm64 __arm64_sys_exit_group(const struct pt_regs *regs) */
     pr_info("[vma_view_filter] TRACE exit_group status=%ld tgid=%d\n",
             (long)*(unsigned long *)args->arg0,
@@ -653,7 +672,13 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_exit_group failed: %d\n", ret); kf_sys_exit_group = 0; }
     }
 
-    pr_info("[vma_view_filter] init version=1.0.10 target=%d "
+    kf_do_group_exit = (void *)kallsyms_lookup_name("do_group_exit");
+    if (kf_do_group_exit != 0) {
+        ret = hook_wrap2(kf_do_group_exit, vf_die_before, 0, 0);
+        if (ret != 0) { pr_warn("[vma_view_filter] hook do_group_exit failed: %d\n", ret); kf_do_group_exit = 0; }
+    }
+
+    pr_info("[vma_view_filter] init version=1.0.11 target=%d "
             "maps=%d smaps=%d status=%d comm=%d sig=%d exitgrp=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
             kf_proc_pid_status != 0, kf_proc_task_name != 0,
@@ -680,7 +705,9 @@ static long vf_control(const char *ctl_args, char *__user out_msg, int outlen)
         }
         vf_guard_on = (vf_guard_count > 0);
     } else if (ctl_args && strncmp(ctl_args, "trace:", 6) == 0) {
-        vf_trace_on = (ctl_args[6] != '0');
+        vf_trace_tgid = vf_parse_pid(ctl_args + 6);
+        vf_trace_on = (vf_trace_tgid >= 0);
+        target_tgid = vf_trace_tgid;
         vf_guard_on = 0;
         vf_guard_count = 0;
     } else if (ctl_args && strncmp(ctl_args, "off", 3) == 0) {
@@ -720,6 +747,7 @@ static long vf_exit(void *__user reserved)
     if (kf_sys_tgkill != 0) { hook_unwrap(kf_sys_tgkill, vf_tgkill_before, 0); kf_sys_tgkill = 0; }
     if (kf_force_sig_info != 0) { hook_unwrap(kf_force_sig_info, vf_sig_before, 0); kf_force_sig_info = 0; }
     if (kf_sys_exit_group != 0) { hook_unwrap(kf_sys_exit_group, vf_exitgrp_before, 0); kf_sys_exit_group = 0; }
+    if (kf_do_group_exit != 0) { hook_unwrap(kf_do_group_exit, vf_die_before, 0); kf_do_group_exit = 0; }
     pr_info("[vma_view_filter] exit guard_hits=%lu hits=%lu\n", vf_guard_hits, vf_hits);
     return 0;
 }
