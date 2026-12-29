@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.15");
+KPM_VERSION("1.0.16");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -542,7 +542,7 @@ static void vf_kill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     pid = (int)args->arg0;
     sig = (int)args->arg1;
-    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) && (sig == 9 || sig == 15 || sig == 6 || sig == 19)) {
         args->arg1 = 0;
         vf_guard_hits++;
     }
@@ -555,7 +555,7 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     tgid = (int)args->arg0;
     sig = (int)args->arg2;
-    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) && (sig == 9 || sig == 15 || sig == 6)) {
+    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) && (sig == 9 || sig == 15 || sig == 6 || sig == 19)) {
         args->arg2 = 0;
         vf_guard_hits++;
     }
