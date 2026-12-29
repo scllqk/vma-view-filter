@@ -44,7 +44,7 @@ jobs:
           H=mkpms/build/kpms/vma_view_filter/vma_view_filter.kpm
           test -s "$H"
           aarch64-linux-gnu-nm "$H" | grep -q "kpm_initcall"
-          strings -a "$H" | grep -q "version=1.0.18"
+          strings -a "$H" | grep -q "version=1.0.19"
           echo SMOKE-OK
 
       - name: Upload artifact

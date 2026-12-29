@@ -23,7 +23,6 @@
 #include <ksyms.h>
 #include <ktypes.h>
 #include <asm/current.h>
-#include <asm/ptrace.h>
 #include <linux/printk.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -31,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.18");
+KPM_VERSION("1.0.19");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -56,25 +55,12 @@ static int vf_hexv(char c);
 
 static int target_tgid = -1;
 static unsigned long vf_hits;
-static char vf_guard_comm[16];
-static int vf_guard_on;
-static unsigned long vf_guard_hits;
-static void *kf_sys_kill;
-static void *kf_sys_tgkill;
-static void *kf_sys_clone;
-static unsigned long vf_clone_redirects;
-static struct mm_struct *vf_stub_mm;
-static unsigned long vf_stub_base;
-static unsigned long vf_ret_stub;
 static void (*kf_get_task_comm)(char *, unsigned long, void *);
 
 static void *kf_show_map_vma;
 static void *kf_show_smap;
 static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
-static void vf_kill_before(hook_fargs2_t *args, void *udata);
-static void vf_capture_ld_base(const char *line, unsigned long len);
-static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -502,7 +488,6 @@ static void vf_maps_after(hook_fargs2_t *args, void *udata)
         unsigned long lstart = pos;
         while (pos < end && m->buf[pos] != '\n')
             pos++;
-        vf_capture_ld_base(m->buf + lstart, pos - lstart);
         vf_maps_line(m->buf + lstart, pos - lstart);
         if (pos < end)
             pos++;
@@ -531,115 +516,6 @@ static void vf_task_name_after(hook_fargs2_t *args, void *udata)
     vf_task_name_rewrite(m->buf, start, end);
 }
 
-
-/* Optional target-scoped self-signal guard, enabled by "ctl0 comm:<name>".
- * Only suppresses fatal signals a guarded process sends to itself; no effect
- * on other processes or on signals sent to other pids. */
-static int vf_comm_guarded(void)
-{
-    char comm[16] = { 0 };
-    if (!vf_guard_on || kf_get_task_comm == 0) return 0;
-    kf_get_task_comm(comm, sizeof(comm), (void *)current);
-    return strncmp(comm, vf_guard_comm, 15) == 0;
-}
-
-static void vf_kill_before(hook_fargs2_t *args, void *udata)
-{
-    int pid, sig;
-    (void)udata;
-    if (!vf_comm_guarded()) return;
-    pid = (int)args->arg0;
-    sig = (int)args->arg1;
-    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) && (sig == 9 || sig == 15 || sig == 6 || sig == 19)) {
-        args->arg1 = 0;
-        vf_guard_hits++;
-    }
-}
-
-static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
-{
-    int tgid, sig;
-    (void)udata;
-    if (!vf_comm_guarded()) return;
-    tgid = (int)args->arg0;
-    sig = (int)args->arg2;
-    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) && (sig == 9 || sig == 15 || sig == 6 || sig == 19)) {
-        args->arg2 = 0;
-        vf_guard_hits++;
-    }
-}
-
-static void vf_clone_before(hook_fargs2_t *args, void *udata);
-
-/* ---------- kernel-side clone TLS redirect (covers raw svc clone) ---------- */
-/* User-memory access and ld_base are obtained without opaque task/mm fields:
- * _copy_from_user/_copy_to_user are resolved via kallsyms, and libDexHelper.so's
- * base is captured when the target reads its own /proc/self/maps. Only the data
- * pointer at tls+96 is rewritten to an existing RET inside the same module. */
-static unsigned long (*kf_copy_from_user)(void *, const void __user *, unsigned long);
-static unsigned long (*kf_copy_to_user)(void __user *, const void *, unsigned long);
-static int (*kf_probe_user_read)(void *, const void __user *, unsigned long);
-static int (*kf_probe_user_write)(void __user *, const void *, unsigned long);
-static unsigned long vf_ld_base;
-static unsigned long vf_ret_off = 0x6a160UL;
-
-static int vf_user_read(void *dst, const void __user *src, unsigned long n)
-{
-    if (kf_copy_from_user) return kf_copy_from_user(dst, src, n) == 0 ? 0 : -1;
-    if (kf_probe_user_read) return kf_probe_user_read(dst, src, n);
-    return -1;
-}
-
-static int vf_user_write(void __user *dst, const void *src, unsigned long n)
-{
-    if (kf_copy_to_user) return kf_copy_to_user(dst, src, n) == 0 ? 0 : -1;
-    if (kf_probe_user_write) return kf_probe_user_write(dst, src, n);
-    return -1;
-}
-
-static void vf_capture_ld_base(const char *line, unsigned long len)
-{
-    unsigned long base = 0;
-    int i;
-    if (!vf_find(line, len, "libDexHelper.so", 15)) return;
-    for (i = 0; i < 16 && i < len; i++) {
-        int v = vf_hexv(line[i]);
-        if (v < 0) break;
-        base = (base << 4) | (unsigned long)v;
-    }
-    if (base != 0) vf_ld_base = base;
-}
-
-static void vf_clone_before(hook_fargs2_t *args, void *udata)
-{
-    struct pt_regs *regs;
-    unsigned long flags, tls, entry, stub;
-    (void)udata;
-
-    if (target_tgid < 0 && !vf_guard_on) return;
-    if (target_tgid >= 0 && target_tgid != 0 && kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
-    if (!kf_sys_clone || !args || !args->arg0 || vf_ld_base == 0) return;
-    regs = (struct pt_regs *)args->arg0;
-    flags = regs->regs[0];
-    tls = regs->regs[4];           /* x4 = tls on __arm64_sys_clone(pt_regs *) */
-    if (!(flags & 0x80000UL) || tls == 0) return;
-    if (vf_user_read(&entry, (void __user *)(tls + 96), sizeof(entry)) != 0) return;
-    {
-        static const unsigned long detect_offs[] = {
-            0x2c91cUL, 0x45020UL, 0x3de0cUL, 0x59620UL,
-            0x4624cUL, 0x4b348UL, 0x4c020UL
-        };
-        unsigned long off = entry - vf_ld_base, k;
-        if (entry < vf_ld_base || off >= 0xf2000UL) return;
-        for (k = 0; k < sizeof(detect_offs) / sizeof(detect_offs[0]); k++)
-            if (off == detect_offs[k]) goto do_redirect;
-        return;
-    }
-do_redirect:
-    stub = vf_ld_base + vf_ret_off;
-    if (vf_user_write((void __user *)(tls + 96), &stub, sizeof(stub)) == 0)
-        vf_clone_redirects++;
-}
 
 /* ---------- module entry points ---------- */
 
@@ -704,26 +580,6 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
     kf_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
     if (kf_get_task_comm == 0)
         pr_warn("[vma_view_filter] __get_task_comm not found\n");
-    kf_sys_kill = (void *)kallsyms_lookup_name("__arm64_sys_kill");
-    if (kf_sys_kill != 0) {
-        ret = hook_wrap2(kf_sys_kill, vf_kill_before, 0, 0);
-        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_kill failed: %d\n", ret); kf_sys_kill = 0; }
-    }
-    kf_sys_tgkill = (void *)kallsyms_lookup_name("__arm64_sys_tgkill");
-    if (kf_sys_tgkill != 0) {
-        ret = hook_wrap2(kf_sys_tgkill, vf_tgkill_before, 0, 0);
-        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_tgkill failed: %d\n", ret); kf_sys_tgkill = 0; }
-    }
-    kf_copy_from_user = (void *)kallsyms_lookup_name("_copy_from_user");
-    kf_copy_to_user = (void *)kallsyms_lookup_name("_copy_to_user");
-    kf_probe_user_read = (void *)kallsyms_lookup_name("probe_user_read");
-    kf_probe_user_write = (void *)kallsyms_lookup_name("probe_user_write");
-    kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
-    if (kf_sys_clone != 0) {
-        ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
-        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_clone failed: %d\n", ret); kf_sys_clone = 0; }
-    }
-
     pr_info("[vma_view_filter] init version=1.0.5 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
@@ -735,23 +591,13 @@ static long vf_control(const char *ctl_args, char *__user out_msg, int outlen)
 {
     (void)out_msg;
     (void)outlen;
-    if (ctl_args && strncmp(ctl_args, "comm:", 5) == 0) {
-        const char *p = ctl_args + 5;
-        unsigned long i = 0;
-        while (i < 15 && p[i] != 0 && p[i] != ' ') {
-            vf_guard_comm[i] = p[i];
-            i++;
-        }
-        vf_guard_comm[i] = 0;
-        vf_guard_on = (i > 0);
-    } else if (ctl_args && strncmp(ctl_args, "off", 3) == 0) {
-        vf_guard_on = 0;
+    if (ctl_args && strncmp(ctl_args, "off", 3) == 0) {
         target_tgid = -1;
     } else {
         target_tgid = vf_parse_pid(ctl_args);
     }
-    pr_info("[vma_view_filter] control target_tgid=%d guard=%d:%s guard_hits=%lu clone_redir=%lu hits=%lu\n",
-            target_tgid, vf_guard_on, vf_guard_comm, vf_guard_hits, vf_clone_redirects, vf_hits);
+    pr_info("[vma_view_filter] control target_tgid=%d hits=%lu\n",
+            target_tgid, vf_hits);
     return 0;
 }
 
@@ -774,10 +620,7 @@ static long vf_exit(void *__user reserved)
         hook_unwrap(kf_proc_task_name, vf_seq_before, vf_task_name_after);
         kf_proc_task_name = 0;
     }
-    if (kf_sys_kill != 0) { hook_unwrap(kf_sys_kill, vf_kill_before, 0); kf_sys_kill = 0; }
-    if (kf_sys_tgkill != 0) { hook_unwrap(kf_sys_tgkill, vf_tgkill_before, 0); kf_sys_tgkill = 0; }
-    if (kf_sys_clone != 0) { hook_unwrap(kf_sys_clone, vf_clone_before, 0); kf_sys_clone = 0; }
-    pr_info("[vma_view_filter] exit guard_hits=%lu clone_redir=%lu hits=%lu\n", vf_guard_hits, vf_clone_redirects, vf_hits);
+    pr_info("[vma_view_filter] exit hits=%lu\n", vf_hits);
     return 0;
 }
 
