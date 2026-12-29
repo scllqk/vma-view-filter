@@ -558,8 +558,14 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
         kf_probe_user_read == 0 || kf_probe_user_write == 0) return;
     tls = (unsigned long)args->arg3;
     if (!tls) return;
-    if (kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn))) return;
     vf_clone_seen++;
+    fn = 0;
+    {
+        int prc = kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn));
+        if (vf_clone_seen <= 4)
+            pr_info("[vma_view_filter] clone tls=%lx fn=%lx prc=%d\n", tls, fn, prc);
+        if (prc) return;
+    }
     for (i = 0; i < sizeof(vf_thread_offs) / sizeof(vf_thread_offs[0]); i++) {
         off = vf_thread_offs[i];
         if ((fn & 0xfffUL) != (off & 0xfffUL)) continue;
