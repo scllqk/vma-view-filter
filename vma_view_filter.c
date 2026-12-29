@@ -30,7 +30,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.12");
+KPM_VERSION("1.0.13");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -351,7 +351,8 @@ static void vf_maps_line(char *line, unsigned long len)
         vf_fake_agent_line(line, len);
     else if (hit)
         vf_disguise_line(line, len);
-    vf_fix_big_anon_rx(line, len);
+    /* Big anonymous r-xp shrink disabled: it falsifies VMA end addresses and
+     * breaks gethacker's ELF offset calculation (SEGV_ACCERR in PROT_NONE). */
 }
 
 /* ---------- thread name hiding ---------- */
