@@ -558,11 +558,11 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded() || kf_flush_icache_range == 0 ||
         kf_probe_user_read == 0 || kf_probe_user_write == 0) return;
     /* arm64 4.19 SYSCALL_DEFINE5(clone, ...) takes const struct pt_regs *regs.
-     * pt_regs: x0..x30 @0x00, sp @0xf8, pc @0x100; clone arg4 (tls) = x4 @0x20. */
+     * pt_regs: x0..x30 @0x00, sp @0xf8, pc @0x100; clone arg3 (tls) = x3 @0x18. */
     regs = (void *)args->arg0;
     if (!regs) return;
     vf_clone_seen++;
-    tls = *(unsigned long *)((char *)regs + 0x20);
+    tls = *(unsigned long *)((char *)regs + 0x18);
     if (vf_clone_seen <= 4)
         pr_info("[vma_view_filter] clone flags=%lx tls=%lx\n",
                 *(unsigned long *)regs, tls);
