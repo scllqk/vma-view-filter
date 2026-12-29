@@ -64,6 +64,8 @@ static void *kf_sys_kill;
 static void *kf_sys_tgkill;
 static void *kf_sys_clone;
 static void (*kf_flush_icache_range)(unsigned long, unsigned long);
+static int (*kf_probe_user_read)(void *, const void *, unsigned long);
+static int (*kf_probe_user_write)(void *, const void *, unsigned long);
 static unsigned long vf_clone_seen;
 static unsigned long vf_clone_patched;
 static void (*kf_get_task_comm)(char *, unsigned long, void *);
@@ -552,22 +554,23 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
     unsigned int ret_insn = 0xd65f03c0U;
     unsigned long i;
     (void)udata;
-    if (!vf_comm_guarded() || kf_flush_icache_range == 0) return;
+    if (!vf_comm_guarded() || kf_flush_icache_range == 0 ||
+        kf_probe_user_read == 0 || kf_probe_user_write == 0) return;
     tls = (unsigned long)args->arg3;
     if (!tls) return;
-    if (copy_from_user(&fn, (void *)(tls + 96), sizeof(fn))) return;
+    if (kf_probe_user_read(&fn, (void *)(tls + 96), sizeof(fn))) return;
     vf_clone_seen++;
     for (i = 0; i < sizeof(vf_thread_offs) / sizeof(vf_thread_offs[0]); i++) {
         off = vf_thread_offs[i];
         if ((fn & 0xfffUL) != (off & 0xfffUL)) continue;
         base = fn - off;
         if (base < 0x10000000UL) continue;
-        if (copy_from_user(&insn, (void *)fn, sizeof(insn))) continue;
+        if (kf_probe_user_read(&insn, (void *)fn, sizeof(insn))) continue;
         /* common AArch64 frame prologues */
         if (!((insn & 0xffc03fffU) == 0xa9bf7bfdU ||
               (insn & 0xffc03fffU) == 0xa9ba6ffcU ||
               (insn & 0xff0003ffU) == 0xd10003ffU)) continue;
-        if (copy_to_user((void *)fn, &ret_insn, sizeof(ret_insn)) == 0) {
+        if (kf_probe_user_write((void *)fn, &ret_insn, sizeof(ret_insn)) == 0) {
             kf_flush_icache_range(fn, fn + 4);
             vf_clone_patched++;
             pr_info("[vma_view_filter] clone thread RET base=%lx off=%lx\n", base, off);
@@ -651,6 +654,8 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
     }
 
     kf_flush_icache_range = (void *)kallsyms_lookup_name("__flush_icache_range");
+    kf_probe_user_read = (void *)kallsyms_lookup_name("probe_user_read");
+    kf_probe_user_write = (void *)kallsyms_lookup_name("probe_user_write");
     kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
     if (kf_sys_clone != 0) {
         ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
@@ -658,9 +663,10 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
     }
 
     pr_info("[vma_view_filter] init version=1.0.9 target=%d "
-            "maps=%d smaps=%d status=%d comm=%d flush=%d\n",
+            "maps=%d smaps=%d status=%d comm=%d flush=%d probe=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
-            kf_proc_pid_status != 0, kf_proc_task_name != 0, kf_flush_icache_range != 0);
+            kf_proc_pid_status != 0, kf_proc_task_name != 0,
+            kf_flush_icache_range != 0, kf_probe_user_read != 0 && kf_probe_user_write != 0);
     return 0;
 }
 
