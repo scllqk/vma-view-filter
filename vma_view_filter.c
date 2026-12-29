@@ -24,7 +24,6 @@
 #include <ktypes.h>
 #include <asm/current.h>
 #include <asm/ptrace.h>
-#include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -502,6 +501,7 @@ static void vf_maps_after(hook_fargs2_t *args, void *udata)
         unsigned long lstart = pos;
         while (pos < end && m->buf[pos] != '\n')
             pos++;
+        vf_capture_ld_base(m->buf + lstart, pos - lstart);
         vf_maps_line(m->buf + lstart, pos - lstart);
         if (pos < end)
             pos++;
@@ -571,35 +571,42 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
 static void vf_clone_before(hook_fargs2_t *args, void *udata);
 
 /* ---------- kernel-side clone TLS redirect (covers raw svc clone) ---------- */
-/* Find libDexHelper.so's mapped range and a RET (0xd65f03c0) inside it once
- * per mm; only user-memory data at tls+96 is rewritten, never code bytes. */
-static int vf_find_stub(struct mm_struct *mm)
-{
-    struct vm_area_struct *vma;
-    unsigned long p, word;
+/* User-memory access and ld_base are obtained without opaque task/mm fields:
+ * _copy_from_user/_copy_to_user are resolved via kallsyms, and libDexHelper.so's
+ * base is captured when the target reads its own /proc/self/maps. Only the data
+ * pointer at tls+96 is rewritten to an existing RET inside the same module. */
+static unsigned long (*kf_copy_from_user)(void *, const void __user *, unsigned long);
+static unsigned long (*kf_copy_to_user)(void __user *, const void *, unsigned long);
+static int (*kf_probe_user_read)(void *, const void __user *, unsigned long);
+static int (*kf_probe_user_write)(void __user *, const void *, unsigned long);
+static unsigned long vf_ld_base;
+static unsigned long vf_ret_off = 0x6a160UL;
 
-    if (vf_stub_mm == mm && vf_ret_stub != 0)
-        return 1;
-    down_read(&mm->mmap_sem);
-    for (vma = mm->mmap; vma; vma = vma->vm_next) {
-        if (!vma->vm_file) continue;
-        if (strcmp(vma->vm_file->f_path.dentry->d_name.name, "libDexHelper.so") != 0)
-            continue;
-        vf_stub_base = vma->vm_start;
-        for (p = vma->vm_start; p + 4 <= vma->vm_start + 0x4000 && p + 4 <= vma->vm_end; p += 4) {
-            if (probe_user_read(&word, (void __user *)p, 4) != 0)
-                break;
-            if (word == 0xd65f03c0UL) {
-                vf_ret_stub = p;
-                vf_stub_mm = mm;
-                up_read(&mm->mmap_sem);
-                return 1;
-            }
-        }
-        break;
+static int vf_user_read(void *dst, const void __user *src, unsigned long n)
+{
+    if (kf_copy_from_user) return kf_copy_from_user(dst, src, n) == 0 ? 0 : -1;
+    if (kf_probe_user_read) return kf_probe_user_read(dst, src, n);
+    return -1;
+}
+
+static int vf_user_write(void __user *dst, const void *src, unsigned long n)
+{
+    if (kf_copy_to_user) return kf_copy_to_user(dst, src, n) == 0 ? 0 : -1;
+    if (kf_probe_user_write) return kf_probe_user_write(dst, src, n);
+    return -1;
+}
+
+static void vf_capture_ld_base(const char *line, unsigned long len)
+{
+    unsigned long base = 0;
+    int i;
+    if (!vf_find(line, len, "libDexHelper.so", 15)) return;
+    for (i = 0; i < 16 && i < len; i++) {
+        int v = vf_hexv(line[i]);
+        if (v < 0) break;
+        base = (base << 4) | (unsigned long)v;
     }
-    up_read(&mm->mmap_sem);
-    return 0;
+    if (base != 0) vf_ld_base = base;
 }
 
 static void vf_clone_before(hook_fargs2_t *args, void *udata)
@@ -610,16 +617,15 @@ static void vf_clone_before(hook_fargs2_t *args, void *udata)
 
     if (target_tgid < 0 && !vf_guard_on) return;
     if (target_tgid >= 0 && target_tgid != 0 && current->tgid != target_tgid) return;
-    if (!kf_sys_clone || !args || !args->arg0) return;
+    if (!kf_sys_clone || !args || !args->arg0 || vf_ld_base == 0) return;
     regs = (struct pt_regs *)args->arg0;
     flags = regs->regs[0];
     tls = regs->regs[4];           /* x4 = tls on __arm64_sys_clone(pt_regs *) */
-    if (!(flags & 0x80000UL) || tls == 0 || !current->mm) return;
-    if (probe_user_read(&entry, (void __user *)(tls + 96), sizeof(entry)) != 0) return;
-    if (!vf_find_stub(current->mm)) return;
-    if (entry < vf_stub_base || entry >= vf_stub_base + 0xf2000UL) return;
-    stub = vf_ret_stub;
-    if (probe_user_write((void __user *)(tls + 96), &stub, sizeof(stub)) == 0)
+    if (!(flags & 0x80000UL) || tls == 0) return;
+    if (vf_user_read(&entry, (void __user *)(tls + 96), sizeof(entry)) != 0) return;
+    if (entry < vf_ld_base || entry >= vf_ld_base + 0xf2000UL) return;
+    stub = vf_ld_base + vf_ret_off;
+    if (vf_user_write((void __user *)(tls + 96), &stub, sizeof(stub)) == 0)
         vf_clone_redirects++;
 }
 
@@ -696,6 +702,10 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         ret = hook_wrap2(kf_sys_tgkill, vf_tgkill_before, 0, 0);
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_tgkill failed: %d\n", ret); kf_sys_tgkill = 0; }
     }
+    kf_copy_from_user = (void *)kallsyms_lookup_name("_copy_from_user");
+    kf_copy_to_user = (void *)kallsyms_lookup_name("_copy_to_user");
+    kf_probe_user_read = (void *)kallsyms_lookup_name("probe_user_read");
+    kf_probe_user_write = (void *)kallsyms_lookup_name("probe_user_write");
     kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
     if (kf_sys_clone != 0) {
         ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
