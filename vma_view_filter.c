@@ -28,9 +28,10 @@
 #include <linux/string.h>
 #include <linux/sched.h>
 #include <linux/kallsyms.h>
+#include <linux/uaccess.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.8");
+KPM_VERSION("1.0.9");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -61,7 +62,10 @@ static int vf_guard_on;
 static unsigned long vf_guard_hits;
 static void *kf_sys_kill;
 static void *kf_sys_tgkill;
-static void *kf_do_undefinstr;
+static void *kf_sys_clone;
+static void (*kf_flush_icache_range)(unsigned long, unsigned long);
+static unsigned long vf_clone_seen;
+static unsigned long vf_clone_patched;
 static void (*kf_get_task_comm)(char *, unsigned long, void *);
 
 static void *kf_show_map_vma;
@@ -70,7 +74,7 @@ static void *kf_proc_pid_status;
 static void *kf_proc_task_name;
 static void vf_kill_before(hook_fargs2_t *args, void *udata);
 static void vf_tgkill_before(hook_fargs2_t *args, void *udata);
-static void vf_undef_before(hook_fargs2_t *args, void *udata);
+static void vf_clone_before(hook_fargs2_t *args, void *udata);
 static int (*kf_task_pid_nr_ns)(void *task, int type, void *ns);
 
 /* ---------- tiny string helpers (no libc calls inside kernel) ---------- */
@@ -511,7 +515,8 @@ static void vf_kill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     pid = (int)args->arg0;
     sig = (int)args->arg1;
-    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) && sig != 0) {
+    if ((pid == kf_task_pid_nr_ns((void *)current, 1, 0) || pid == -1) &&
+        (sig == 9 || sig == 15 || sig == 6)) {
         args->arg1 = 0;
         vf_guard_hits++;
     }
@@ -524,25 +529,51 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
     if (!vf_comm_guarded()) return;
     tgid = (int)args->arg0;
     sig = (int)args->arg2;
-    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) && sig != 0) {
+    if ((tgid == kf_task_pid_nr_ns((void *)current, 1, 0) || tgid == -1) &&
+        (sig == 9 || sig == 15 || sig == 6)) {
         args->arg2 = 0;
         vf_guard_hits++;
     }
 }
 
-/* Skip one illegal-instruction trap (BRK/HLT) for guarded processes.
- * arm64 struct pt_regs: regs[31] @0x00, sp @0xf8, pc @0x100, pstate @0x108. */
-static void vf_undef_before(hook_fargs2_t *args, void *udata)
+/* Pre-empt detection threads at clone() entry (before the child exists):
+ * bionic pthread_internal_t->start_routine sits at tls+96 on this target.
+ * Patch the first instruction of known detection-thread entries to RET while
+ * the child is not yet alive, then broadcast-flush icache (no cross-core tear). */
+static const unsigned long vf_thread_offs[] = {
+    0x2c91cUL, 0x45020UL, 0x3de0cUL, 0x59620UL,
+    0x4b348UL, 0x4c020UL, 0x4624cUL
+};
+
+static void vf_clone_before(hook_fargs2_t *args, void *udata)
 {
-    void *regs;
-    unsigned long *pc;
+    unsigned long tls, fn, base, off;
+    unsigned int insn;
+    unsigned int ret_insn = 0xd65f03c0U;
+    unsigned long i;
     (void)udata;
-    if (!vf_comm_guarded()) return;
-    regs = (void *)args->arg0;
-    if (!regs) return;
-    pc = (unsigned long *)((char *)regs + 0x100);
-    *pc += 4;
-    vf_guard_hits++;
+    if (!vf_comm_guarded() || kf_flush_icache_range == 0) return;
+    tls = (unsigned long)args->arg3;
+    if (!tls) return;
+    if (copy_from_user(&fn, (void *)(tls + 96), sizeof(fn))) return;
+    vf_clone_seen++;
+    for (i = 0; i < sizeof(vf_thread_offs) / sizeof(vf_thread_offs[0]); i++) {
+        off = vf_thread_offs[i];
+        if ((fn & 0xfffUL) != (off & 0xfffUL)) continue;
+        base = fn - off;
+        if (base < 0x10000000UL) continue;
+        if (copy_from_user(&insn, (void *)fn, sizeof(insn))) continue;
+        /* common AArch64 frame prologues */
+        if (!((insn & 0xffc03fffU) == 0xa9bf7bfdU ||
+              (insn & 0xffc03fffU) == 0xa9ba6ffcU ||
+              (insn & 0xff0003ffU) == 0xd10003ffU)) continue;
+        if (copy_to_user((void *)fn, &ret_insn, sizeof(ret_insn)) == 0) {
+            kf_flush_icache_range(fn, fn + 4);
+            vf_clone_patched++;
+            pr_info("[vma_view_filter] clone thread RET base=%lx off=%lx\n", base, off);
+        }
+        break;
+    }
 }
 
 /* ---------- module entry points ---------- */
@@ -619,16 +650,17 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_tgkill failed: %d\n", ret); kf_sys_tgkill = 0; }
     }
 
-    kf_do_undefinstr = (void *)kallsyms_lookup_name("do_undefinstr");
-    if (kf_do_undefinstr != 0) {
-        ret = hook_wrap2(kf_do_undefinstr, vf_undef_before, 0, 0);
-        if (ret != 0) { pr_warn("[vma_view_filter] hook do_undefinstr failed: %d\n", ret); kf_do_undefinstr = 0; }
+    kf_flush_icache_range = (void *)kallsyms_lookup_name("__flush_icache_range");
+    kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
+    if (kf_sys_clone != 0) {
+        ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
+        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_clone failed: %d\n", ret); kf_sys_clone = 0; }
     }
 
-    pr_info("[vma_view_filter] init version=1.0.8 target=%d "
-            "maps=%d smaps=%d status=%d comm=%d\n",
+    pr_info("[vma_view_filter] init version=1.0.9 target=%d "
+            "maps=%d smaps=%d status=%d comm=%d flush=%d\n",
             target_tgid, kf_show_map_vma != 0, kf_show_smap != 0,
-            kf_proc_pid_status != 0, kf_proc_task_name != 0);
+            kf_proc_pid_status != 0, kf_proc_task_name != 0, kf_flush_icache_range != 0);
     return 0;
 }
 
@@ -657,9 +689,10 @@ static long vf_control(const char *ctl_args, char *__user out_msg, int outlen)
     } else {
         target_tgid = vf_parse_pid(ctl_args);
     }
-    pr_info("[vma_view_filter] control target_tgid=%d guard=%d count=%d first=%s guard_hits=%lu hits=%lu\n",
+    pr_info("[vma_view_filter] control target_tgid=%d guard=%d count=%d first=%s guard_hits=%lu hits=%lu clone_seen=%lu clone_patched=%lu\n",
             target_tgid, vf_guard_on, vf_guard_count,
-            vf_guard_count ? vf_guard_comms[0] : "", vf_guard_hits, vf_hits);
+            vf_guard_count ? vf_guard_comms[0] : "", vf_guard_hits, vf_hits,
+            vf_clone_seen, vf_clone_patched);
     return 0;
 }
 
@@ -684,8 +717,9 @@ static long vf_exit(void *__user reserved)
     }
     if (kf_sys_kill != 0) { hook_unwrap(kf_sys_kill, vf_kill_before, 0); kf_sys_kill = 0; }
     if (kf_sys_tgkill != 0) { hook_unwrap(kf_sys_tgkill, vf_tgkill_before, 0); kf_sys_tgkill = 0; }
-    if (kf_do_undefinstr != 0) { hook_unwrap(kf_do_undefinstr, vf_undef_before, 0); kf_do_undefinstr = 0; }
-    pr_info("[vma_view_filter] exit guard_hits=%lu hits=%lu\n", vf_guard_hits, vf_hits);
+    if (kf_sys_clone != 0) { hook_unwrap(kf_sys_clone, vf_clone_before, 0); kf_sys_clone = 0; }
+    pr_info("[vma_view_filter] exit guard_hits=%lu hits=%lu clone_seen=%lu clone_patched=%lu\n",
+            vf_guard_hits, vf_hits, vf_clone_seen, vf_clone_patched);
     return 0;
 }
 
