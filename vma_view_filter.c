@@ -23,6 +23,8 @@
 #include <ksyms.h>
 #include <ktypes.h>
 #include <asm/current.h>
+#include <asm/ptrace.h>
+#include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -30,7 +32,7 @@
 #include <linux/kallsyms.h>
 
 KPM_NAME("vma_view_filter");
-KPM_VERSION("1.0.16");
+KPM_VERSION("1.0.17");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("per-process memory mapping view normalizer");
@@ -60,6 +62,11 @@ static int vf_guard_on;
 static unsigned long vf_guard_hits;
 static void *kf_sys_kill;
 static void *kf_sys_tgkill;
+static void *kf_sys_clone;
+static unsigned long vf_clone_redirects;
+static struct mm_struct *vf_stub_mm;
+static unsigned long vf_stub_base;
+static unsigned long vf_ret_stub;
 static void (*kf_get_task_comm)(char *, unsigned long, void *);
 
 static void *kf_show_map_vma;
@@ -561,6 +568,61 @@ static void vf_tgkill_before(hook_fargs2_t *args, void *udata)
     }
 }
 
+static void vf_clone_before(hook_fargs2_t *args, void *udata);
+
+/* ---------- kernel-side clone TLS redirect (covers raw svc clone) ---------- */
+/* Find libDexHelper.so's mapped range and a RET (0xd65f03c0) inside it once
+ * per mm; only user-memory data at tls+96 is rewritten, never code bytes. */
+static int vf_find_stub(struct mm_struct *mm)
+{
+    struct vm_area_struct *vma;
+    unsigned long p, word;
+
+    if (vf_stub_mm == mm && vf_ret_stub != 0)
+        return 1;
+    down_read(&mm->mmap_sem);
+    for (vma = mm->mmap; vma; vma = vma->vm_next) {
+        if (!vma->vm_file) continue;
+        if (strcmp(vma->vm_file->f_path.dentry->d_name.name, "libDexHelper.so") != 0)
+            continue;
+        vf_stub_base = vma->vm_start;
+        for (p = vma->vm_start; p + 4 <= vma->vm_start + 0x4000 && p + 4 <= vma->vm_end; p += 4) {
+            if (probe_user_read(&word, (void __user *)p, 4) != 0)
+                break;
+            if (word == 0xd65f03c0UL) {
+                vf_ret_stub = p;
+                vf_stub_mm = mm;
+                up_read(&mm->mmap_sem);
+                return 1;
+            }
+        }
+        break;
+    }
+    up_read(&mm->mmap_sem);
+    return 0;
+}
+
+static void vf_clone_before(hook_fargs2_t *args, void *udata)
+{
+    struct pt_regs *regs;
+    unsigned long flags, tls, entry, stub;
+    (void)udata;
+
+    if (target_tgid < 0 && !vf_guard_on) return;
+    if (target_tgid >= 0 && target_tgid != 0 && current->tgid != target_tgid) return;
+    if (!kf_sys_clone || !args || !args->arg0) return;
+    regs = (struct pt_regs *)args->arg0;
+    flags = regs->regs[0];
+    tls = regs->regs[4];           /* x4 = tls on __arm64_sys_clone(pt_regs *) */
+    if (!(flags & 0x80000UL) || tls == 0 || !current->mm) return;
+    if (probe_user_read(&entry, (void __user *)(tls + 96), sizeof(entry)) != 0) return;
+    if (!vf_find_stub(current->mm)) return;
+    if (entry < vf_stub_base || entry >= vf_stub_base + 0xf2000UL) return;
+    stub = vf_ret_stub;
+    if (probe_user_write((void __user *)(tls + 96), &stub, sizeof(stub)) == 0)
+        vf_clone_redirects++;
+}
+
 /* ---------- module entry points ---------- */
 
 static long vf_init(const char *args, const char *event, void *__user reserved)
@@ -634,6 +696,11 @@ static long vf_init(const char *args, const char *event, void *__user reserved)
         ret = hook_wrap2(kf_sys_tgkill, vf_tgkill_before, 0, 0);
         if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_tgkill failed: %d\n", ret); kf_sys_tgkill = 0; }
     }
+    kf_sys_clone = (void *)kallsyms_lookup_name("__arm64_sys_clone");
+    if (kf_sys_clone != 0) {
+        ret = hook_wrap2(kf_sys_clone, vf_clone_before, 0, 0);
+        if (ret != 0) { pr_warn("[vma_view_filter] hook __arm64_sys_clone failed: %d\n", ret); kf_sys_clone = 0; }
+    }
 
     pr_info("[vma_view_filter] init version=1.0.5 target=%d "
             "maps=%d smaps=%d status=%d comm=%d\n",
@@ -661,8 +728,8 @@ static long vf_control(const char *ctl_args, char *__user out_msg, int outlen)
     } else {
         target_tgid = vf_parse_pid(ctl_args);
     }
-    pr_info("[vma_view_filter] control target_tgid=%d guard=%d:%s guard_hits=%lu hits=%lu\n",
-            target_tgid, vf_guard_on, vf_guard_comm, vf_guard_hits, vf_hits);
+    pr_info("[vma_view_filter] control target_tgid=%d guard=%d:%s guard_hits=%lu clone_redir=%lu hits=%lu\n",
+            target_tgid, vf_guard_on, vf_guard_comm, vf_guard_hits, vf_clone_redirects, vf_hits);
     return 0;
 }
 
@@ -687,7 +754,8 @@ static long vf_exit(void *__user reserved)
     }
     if (kf_sys_kill != 0) { hook_unwrap(kf_sys_kill, vf_kill_before, 0); kf_sys_kill = 0; }
     if (kf_sys_tgkill != 0) { hook_unwrap(kf_sys_tgkill, vf_tgkill_before, 0); kf_sys_tgkill = 0; }
-    pr_info("[vma_view_filter] exit guard_hits=%lu hits=%lu\n", vf_guard_hits, vf_hits);
+    if (kf_sys_clone != 0) { hook_unwrap(kf_sys_clone, vf_clone_before, 0); kf_sys_clone = 0; }
+    pr_info("[vma_view_filter] exit guard_hits=%lu clone_redir=%lu hits=%lu\n", vf_guard_hits, vf_clone_redirects, vf_hits);
     return 0;
 }
 
